@@ -84,18 +84,23 @@ which role they're acting as right now.
 
 ## Step 4 — Snapshot the issue (run-scoped)
 
-**Label preflight** (session-scoped, per target repo): list the frontier labels once, create any
-missing one for every role in the catalog plus `frontier:ready`:
+**Label preflight** (session-scoped, per target repo): list the labels frontier writes once, and
+create any that are missing — one per role in the catalog, `frontier:ready`, and `ready-for-agent`:
 
 ```
-GH_PAGER=cat gh label list --repo <owner>/<repo> --search 'frontier:' --json name --jq '.[].name'
+GH_PAGER=cat gh label list --repo <owner>/<repo> --limit 500 --json name \
+  --jq '.[].name | select(startswith("frontier:") or . == "ready-for-agent")'
 gh label create 'frontier:<code>' --repo <owner>/<repo> --color FBCA04 --description 'Frontier: <Role Name> owes an answer'
 gh label create 'frontier:ready'  --repo <owner>/<repo> --color 0E8A16 --description 'Frontier: all relevant roles clear'
+gh label create 'ready-for-agent' --repo <owner>/<repo> --color 0E8A16 --description 'Fully specified, ready for an AFK agent'
 ```
 
 **New issue:** `gh issue create --repo <repo> --title ... --body ...`, with the current user's role
 attributed in the body. Treat that role's concerns as addressed for this draft — they just wrote
-it. You know the whole snapshot already (your body, no comments, no labels) — no fetch needed.
+it. Before creating it, if the implementation repository (Step 5) isn't implicit from the content
+or the target repo, ask the creator now, while they're here, and put it in the body. They don't
+know → create the issue anyway; it stays an open entry for Step 5 to route. You know the
+whole snapshot already (your body, no comments, no labels) — no fetch needed.
 
 **Existing issue:** one snapshot, two calls:
 
@@ -130,6 +135,15 @@ A relevant role with an open entry needs to be asked — how depends on who's he
   [Step 6](#step-6--if-its-your-turn-answer-now).
 - **Any other role:** plan an entry per [Asking](#asking) and a `frontier:<code>` label.
 
+**Implementation repository.** The spec must name the repository (or repositories) the work lands
+in — often not the repo the issue lives in (e.g. an issue in `onecx/internal-tasks`). Infer it
+first: stated in the body, settled in the thread, or implicit from context (the issue lives in the
+code repo it concerns, or the content unambiguously names one) → use it, no question. Only when it
+isn't known does it become an open entry, and the frontier can't clear without it. Architect and
+Software Engineer can both answer it — put it to whichever costs no extra contact: the invoking
+user if they hold either role, else whichever of the two already has an open turn, else the
+Architect.
+
 Every relevant role clear (after Step 6) and `frontier:ready` not in the snapshot → this run
 clears the frontier; Step 8 handles the transition. Already `frontier:ready` → nothing to write.
 
@@ -154,27 +168,42 @@ thread each run.
 
 1. **Plan** every write of the run up front: each role's tracking-comment edit or new comment
    (bodies written to `$run/<code>.md`), labels to add, labels to remove, and whether this run
-   clears the frontier.
+   clears the frontier. Clearing → also draft the spec now, before the check:
+   - Call the Skill tool for `to-spec`, giving it the issue body plus every role's full
+     tracking-comment chain (oldest first) as its context in place of a live conversation, and the
+     implementation repository to explore.
+   - Tell it explicitly: **draft only** — write the spec to `$run/spec.md` and publish nothing, no
+     issue, comment, or label. Frontier publishes it as the issue body (step 4).
+   - The spec opens with `**Implementation repository:** <owner/repo>` (one line per repo) above
+     the `to-spec` template sections.
 2. **Check once**, right before the first write — compare with the snapshot:
    ```
-   GH_PAGER=cat gh api repos/<o>/<r>/issues/<n> --jq '[.labels[].name] | sort'
+   GH_PAGER=cat gh api repos/<o>/<r>/issues/<n> --jq '{updated_at, labels: ([.labels[].name] | sort)}'
    GH_PAGER=cat gh api --paginate repos/<o>/<r>/issues/<n>/comments --jq '.[] | "\(.id) \(.updated_at)"'
    ```
    Any difference → stop, write nothing, tell the user to re-run.
 3. **Comments:** edit with `gh api -X PATCH repos/<o>/<r>/issues/comments/<id> -F body=@$run/<code>.md`;
    create with `gh api repos/<o>/<r>/issues/<n>/comments -F body=@$run/<code>.md`. The response
    echoes the saved comment — that's your confirmation, no re-read.
-4. **Clearing the frontier:** call the Skill tool for `to-spec`, giving it the issue body plus
-   every role's full tracking-comment chain (oldest first) as its context in place of a live
-   conversation. Tell it explicitly: append the spec to *this* issue (`<owner/repo>#<number>`),
-   don't open a new one.
+4. **Clearing the frontier** — the spec becomes the issue body:
+   - Original body has substance the spec doesn't make redundant (anything beyond an empty or
+     placeholder body) → first post it as a comment, so it's preserved before anything is replaced:
+     ```
+     📜 **Original issue description** — replaced by the Frontier spec
+
+     <original body, verbatim>
+     ```
+   - Then replace the body:
+     `gh api -X PATCH repos/<o>/<r>/issues/<n> -F body=@$run/spec.md`.
 5. **Labels:** one `gh issue edit --add-label` or `--remove-label` per label, never combined —
-   adds first, then removes, `frontier:ready` last. Touch only `frontier:*` labels.
-6. **A failed write may be partial.** Re-fetch just that resource (the comment, or the label list)
+   adds first, then removes. Clearing adds `ready-for-agent` (other systems pick up agent-ready
+   work by it), then `frontier:ready` last. Those two and `frontier:<code>` are the only labels
+   frontier touches.
+6. **A failed write may be partial.** Re-fetch just that resource (the comment, the issue body, or the label list)
    before retrying or reporting.
 7. **Verify** with one label read: a `frontier:<code>` for each role still holding an open entry
-   and none for any other role; on clearing, no `frontier:<code>` left and `frontier:ready`
-   present. Report any mismatch to the user specifically.
+   and none for any other role; on clearing, no `frontier:<code>` left and both `ready-for-agent`
+   and `frontier:ready` present. Report any mismatch to the user specifically.
 
 ## One comment per role — and the authorship wall
 
@@ -229,3 +258,5 @@ conversation — and is recorded into the tracking comment. A human's own commen
   be set at once.
 - `frontier:ready` — every relevant role is clear. Stable, reserved name: a future automation
   stage keys off it.
+- `ready-for-agent` — the shared triage state other systems use to pick up agent-ready work;
+  applied together with `frontier:ready` when the frontier clears.

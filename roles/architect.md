@@ -5,6 +5,7 @@ code: ARCH
 
 ## Answers
 
+- Which repository (or repositories) the work lands in.
 - Overall system/component design approach and how it fits the existing architecture.
 - Integration points: which systems/services are involved and how they communicate.
 - Data model and API shape at a high level (not implementation-level detail).
