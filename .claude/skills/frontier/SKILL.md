@@ -63,6 +63,12 @@ This gives you `roles/*.md` (each with `name` and `code` frontmatter, an "Answer
 
 ## Step 3 — Who's asking
 
+Once per session, not once per invocation: if you already resolved this earlier in the current
+conversation, reuse that login and role — roles don't change mid-session, so skip straight to
+Step 4.
+
+Otherwise, resolve it now and hold onto it for the rest of the session:
+
 ```
 gh api user --jq .login
 ```
@@ -104,44 +110,82 @@ frontier only stays open because of a real unanswered or reopened question, neve
 turn-taking rule.
 
 If a relevant role has no open turn yet but has an open question to answer (either a fresh one or
-a reopened one from Step 6), give them one: apply `frontier:<code>` and post per
-[Asking](#asking). If every relevant role's frontier is clear, apply `frontier:ready` (see
-[Labels](#labels)) instead of any role label.
+a reopened one from Step 7), give them one — but *how* depends on whether they're the one you're
+talking to right now:
 
-## Step 6 — Minimal-contact re-asks
+- **The role resolved in Step 3 (whoever invoked you):** they're present in this conversation.
+  Don't just report the open question and stop — go to [Step 6](#step-6--if-its-your-turn-answer-now).
+- **Any other role:** apply `frontier:<code>` and post/append per [Asking](#asking); they aren't
+  here to answer synchronously.
+
+If every relevant role's frontier is clear (including the invoking user's, after Step 6), apply
+`frontier:ready` (see [Labels](#labels)) instead of any role label.
+
+## Step 6 — If it's your turn, answer now
+
+If the role resolved in Step 3 has an open question — one it already had, or one this very run's
+Step 5 just opened or reopened for it — ask it here instead of leaving it to a status report:
+
+1. Show the exact open question(s) for that role: their `Q-<CODE>` ids and full text.
+2. Wait for the user's answer.
+3. Record it in that role's tracking comment per [Resolving](#resolving), attributed to the
+   current user by name — same mechanism as any other answer, just arriving synchronously instead
+   of found in the thread.
+4. Re-run Step 5 — the new answer may open, close, or reshape questions for other roles.
+
+Skip this step entirely if the invoking user's role has no open question this run.
+
+## Step 7 — Minimal-contact re-asks
 
 When a later role's answer invalidates something an earlier role already settled, don't re-ping
 them immediately. Note it, and only surface it the next time that role would naturally be
 addressed anyway — folded into that same ask, not a separate one. There is nothing to persist for
 this: re-derive it from the thread every run, the same way you derive everything else.
 
+## One comment per role — and the authorship wall
+
+Each role gets a single running comment holding its whole Q&A history on this issue: every
+question asked of that role and, inline beneath each, its answer once resolved. Address the role,
+not a person — a role can have several people behind it. Entry format:
+
+```
+🎯 **Frontier — <Role Name>**
+
+**Q-<CODE>-<major>.<minor>**
+<question body>
+✅ Answered by @<github-login>: <answer, or a one-line paraphrase if it arrived via Step 6>
+```
+
+An entry with no `✅ Answered by` line is still open. IDs are hierarchical per role: bump
+`<major>` for a new question topic, add a `.minor` for a follow-up on an existing one.
+
+GitHub only lets a comment's original author (or a repo admin) edit it — you're running as
+whichever human invoked you, and that changes from run to run, so you will regularly be unable to
+edit the comment a *previous* run created. Handle this in [Asking](#asking) and
+[Resolving](#resolving) the same way:
+
+1. Find the role's most recent tracking comment (search comments for the `🎯 **Frontier — <Role
+   Name>**` header; there may be more than one — see step 3).
+2. Its author is the current user (Step 3's login)? Edit it directly.
+3. Otherwise, post a **new** comment for this role — same header, first line noting
+   `_(continued from <link to the previous one>)_` — and use that going forward. This is now the
+   role's active tracking comment; older ones stay as read-only history.
+
+A role's frontier can therefore span a short chain of comments. When reading its history (Step 5),
+read the whole chain, oldest first, not just the latest — an older one can still hold an entry no
+later one answered.
+
 ## Asking
 
-Address the role, not a person — a role can have several people behind it:
-
-```
-🎯 **Question for <Role Name>** — Q-<CODE>-<major>.<minor>
-
-<question body>
-```
-
-IDs are hierarchical per role: bump `<major>` for a new question topic, add a `.minor` for a
-follow-up or clarification on an existing one.
-
-**One open ask per role at a time.** If `frontier:<code>` is already set for a role, don't post a
-second comment — edit the existing open tool comment to add the new question(s) into it.
+New question, or a follow-up on an already-open one: append an entry (or a `.minor` entry) to the
+role's active tracking comment, per the rule above.
 
 ## Resolving
 
-When a reply in the thread answers an open question, edit *that same question comment* (the one
-you posted) to append:
-
-```
-✅ Resolved by @<github-login>: <one-line paraphrase of the answer>
-```
-
-Edit only comments you authored. Never edit or delete a human's comment — resolution lives beside
-the question because you added it there, not because you touched their words.
+Answer found in the thread, or arriving synchronously via Step 6: edit the entry it answers, in
+the role's active tracking comment, to add its `✅ Answered by` line — never edit a human's own
+comment; the answer's *content* comes from there, but it's recorded into the tracking comment, not
+onto their comment.
 
 ## Labels
 
