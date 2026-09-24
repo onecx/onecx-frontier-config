@@ -7,201 +7,225 @@ disable-model-invocation: true
 # OneCX Frontier
 
 Where `grill-me` assumes one person can answer every open question about a ticket, frontier
-assumes the questions belong to different roles. Each run: read the issue fresh, work out which
-roles still owe an answer (the **frontier**), and either ask, resolve, or declare it clear.
+assumes the questions belong to different roles. Each run: snapshot the issue, work out which
+roles still owe an answer (the **frontier**), then ask, resolve, or declare it clear.
 
-There is no separate state store. Everything you need to decide what happens next lives in two
-places, read fresh on **every** invocation: the config repo (roles + user mapping) and the target
-GitHub issue itself (body, comments, labels). Never rely on issue state read earlier in this
-conversation, even from a `/frontier` run moments ago — someone may have written to the issue
-since. Re-fetch.
+There is no separate state store: the config repo (roles + user mapping) and the GitHub issue
+itself (body, comments, labels) hold everything.
 
 ## Reference docs
 
-- [SETUP.md](SETUP.md): one-time local bootstrap, only needed the first time frontier runs on a
-  machine.
+- [SETUP.md](SETUP.md): one-time local bootstrap, only when no config repo can be resolved.
+
+## Session-scoped vs. run-scoped
+
+Spend reads where state can actually change:
+
+- **Session-scoped** — resolve once per conversation, reuse on every later `/frontier` run:
+  identity (Step 3), config repo resolution and cache refresh per target repo (Step 2), label
+  preflight per target repo (Step 4).
+- **Run-scoped** — one **snapshot** of the issue per run (Step 4). Analysis works from the
+  snapshot; the only further reads in a run are the narrow fingerprint and label check in Step 8.
+  Issue state from an *earlier* run is stale — others may have written since — so each run takes
+  its own snapshot.
+
+## CLI conventions
+
+- Prefix reads with `GH_PAGER=cat PAGER=cat NO_COLOR=1` so output stays machine-readable.
+- Write JSON to the run directory and query it with `jq`; print only the fields you need, never a
+  whole response into context. Run directory: `/tmp/frontier-<owner>-<repo>-<number>/` (`mkdir -p`
+  it first). Shell state doesn't carry between commands, so spell the path out in each one — `$run`
+  below stands for it.
+- Use the REST API for comments: comment edits need the numeric REST `id`.
 
 ## Step 1 — What are we working on
 
-Parse the invocation to find the **target repo** first — which config repo applies (Step 2)
-depends on it:
+Find the **target repo** first — which config repo applies (Step 2) depends on it:
 
 - An issue URL/`owner/repo#number` → target repo is embedded in it; continuing that issue.
-- No issue reference, but requirement content → creating a new issue. Resolve the target repo:
-  current directory's `git remote` if it's a checkout of a project repo, else the user config's
-  `default_repo` (Step 2), else ask (and offer to save the answer as `default_repo` for next time).
-  Don't create the issue yet — Step 4 does that, once identity is resolved.
+- No issue reference, but requirement content → creating a new issue. Target repo: current
+  directory's `git remote` if it's a project checkout, else the user config's `default_repo`, else
+  ask (and offer to save the answer as `default_repo`). Step 4 creates the issue, once identity is
+  known.
 - Neither → ask what ticket to work on.
 
-## Step 2 — Config repo
+## Step 2 — Config repo (session-scoped)
 
-A project can pin its own config repo by committing `.frontier.yml` at its root:
+Already resolved for this target repo this session → reuse it, skip to Step 3.
 
-```yaml
-config_repo: https://github.com/onecx/onecx-frontier-config
-```
-
-Check the target repo for it first — regardless of whether it's checked out locally:
+A project can pin its own config repo with `.frontier.yml` at its root
+(`config_repo: https://github.com/onecx/onecx-frontier-config`). Check the target repo first,
+whether or not it's checked out locally:
 
 ```
-gh api repos/<owner>/<repo>/contents/.frontier.yml --jq '.content' | base64 -d
+GH_PAGER=cat gh api repos/<owner>/<repo>/contents/.frontier.yml --jq '.content' | base64 -d
 ```
 
-Found → that's the config repo for this run. Not found (404) → fall back to `config_repo` in
-`~/.config/frontier/config.yml`. Neither exists → this machine has never run frontier and this
-project hasn't pinned one: follow [SETUP.md](SETUP.md), then continue here.
+Found → that's the config repo. 404 → `config_repo` from `~/.config/frontier/config.yml`. Neither
+→ follow [SETUP.md](SETUP.md), then continue here.
 
-Once resolved, refresh the local cache before doing anything else (keyed by config repo URL, since
-different projects may point at different ones):
+The cache lives at `~/.cache/frontier/<owner>-<repo>` of the *config* repo (e.g.
+`~/.cache/frontier/onecx-onecx-frontier-config`). Clone it with `git clone --depth 1` if absent,
+else `git -C <cache> pull --ff-only`.
 
-```
-git -C ~/.cache/frontier/<config-repo-slug> pull --ff-only
-```
+It holds `roles/*.md` (frontmatter `name` and `code`, sections "Answers" and "Does not answer")
+and `users.yml` (`users[].roles`, `users[].identities.github`).
 
-This gives you `roles/*.md` (each with `name` and `code` frontmatter, an "Answers" section, a
-"Does not answer" section) and `users.yml` (`users[].roles`, `users[].identities.github`).
+## Step 3 — Who's asking (session-scoped)
 
-## Step 3 — Who's asking
-
-Once per session, not once per invocation: if you already resolved this earlier in the current
-conversation, reuse that login and role — roles don't change mid-session, so skip straight to
-Step 4.
-
-Otherwise, resolve it now and hold onto it for the rest of the session:
+Already resolved this session → reuse it, skip to Step 4. Otherwise:
 
 ```
-gh api user --jq .login
+GH_PAGER=cat gh api user --jq .login
 ```
 
-Match against `users.yml` → `identities.github`. No match, or matches more than one role: ask the
-user directly which role they're acting as right now — don't guess.
+Match against `users.yml` → `identities.github`. No match, or more than one role: ask the user
+which role they're acting as right now.
 
-## Step 4 — Get the issue
+## Step 4 — Snapshot the issue (run-scoped)
 
-Creating a new issue (Step 1 found content, no existing issue): create it now
-(`gh issue create --repo <repo> --title ... --body ...`) with the current user's role attributed
-in the body. Treat this role's own concerns as already addressed for this draft — they just wrote
-it, there's nothing to ask them about their own submission — then continue to Step 5.
-
-Continuing an existing issue: fetch it.
+**Label preflight** (session-scoped, per target repo): list the frontier labels once, create any
+missing one for every role in the catalog plus `frontier:ready`:
 
 ```
-gh issue view <number> --repo <owner/repo> --json number,title,body,author,labels,comments,url
+GH_PAGER=cat gh label list --repo <owner>/<repo> --search 'frontier:' --json name --jq '.[].name'
+gh label create 'frontier:<code>' --repo <owner>/<repo> --color FBCA04 --description 'Frontier: <Role Name> owes an answer'
+gh label create 'frontier:ready'  --repo <owner>/<repo> --color 0E8A16 --description 'Frontier: all relevant roles clear'
 ```
 
-This is the entire history you have to work with. No prior triage notes, no hidden queue — if it
-isn't in the body, a comment, or the current labels, it doesn't exist yet.
+**New issue:** `gh issue create --repo <repo> --title ... --body ...`, with the current user's role
+attributed in the body. Treat that role's concerns as addressed for this draft — they just wrote
+it. You know the whole snapshot already (your body, no comments, no labels) — no fetch needed.
+
+**Existing issue:** one snapshot, two calls:
+
+```
+GH_PAGER=cat NO_COLOR=1 gh api repos/<o>/<r>/issues/<n> \
+  --jq '{title, body, updated_at, labels: [.labels[].name]}' > "$run/issue.json"
+GH_PAGER=cat NO_COLOR=1 gh api --paginate repos/<o>/<r>/issues/<n>/comments \
+  --jq '.[] | {id, user: .user.login, created_at, updated_at, html_url, body}' > "$run/comments.jsonl"
+```
+
+This snapshot is the entire history for this run: if it isn't in the body, a comment, or the
+labels, it doesn't exist yet.
 
 ## Step 5 — Work out the frontier
 
-For each role in the config repo, decide if it's **relevant** to this specific issue by matching
-the issue content against that role's "Answers" section (and ruling it out via "Does not answer").
-Not every issue needs every role — a pure infra ticket may never need the UX Designer. Irrelevant
-roles are never engaged and never block readiness.
+**Relevance.** A role with a tracking comment is already engaged, hence relevant. For every other
+role, match the issue content against its "Answers" section (ruled out by "Does not answer").
+Irrelevant roles are never engaged and never block readiness.
 
-For each *relevant* role, read the full comment thread and work out, fresh, every time:
+For each relevant role, from its tracking-comment chain and the human comments in the snapshot:
 
-- questions already asked of them that remain unanswered,
-- questions a later answer has provisionally invalidated that they still need to confirm,
-- whether they currently have an open turn (a `frontier:<code>` label already set).
+- entries still open (see [Resolving](#resolving) for what counts as answered),
+- answers in human comments that resolve an open entry,
+- settled entries a later answer has invalidated (see Step 7).
 
-Multiple roles can be open at once — independent frontiers don't need to serialize. A role's
-frontier only stays open because of a real unanswered or reopened question, never because of a
-turn-taking rule.
+Roles are independent: several can be open at once. A role stays open only while it holds a real
+open entry.
 
-If a relevant role has no open turn yet but has an open question to answer (either a fresh one or
-a reopened one from Step 7), give them one — but *how* depends on whether they're the one you're
-talking to right now:
+A relevant role with an open entry needs to be asked — how depends on who's here:
 
-- **The role resolved in Step 3 (whoever invoked you):** they're present in this conversation.
-  Don't just report the open question and stop — go to [Step 6](#step-6--if-its-your-turn-answer-now).
-- **Any other role:** apply `frontier:<code>` and post/append per [Asking](#asking); they aren't
-  here to answer synchronously.
+- **The invoking user's role (Step 3):** they're present. Go to
+  [Step 6](#step-6--if-its-your-turn-answer-now).
+- **Any other role:** plan an entry per [Asking](#asking) and a `frontier:<code>` label.
 
-If every relevant role's frontier is clear (including the invoking user's, after Step 6), apply
-`frontier:ready` (see [Labels](#labels)) instead of any role label.
+Every relevant role clear (after Step 6) and `frontier:ready` not in the snapshot → this run
+clears the frontier; Step 8 handles the transition. Already `frontier:ready` → nothing to write.
 
 ## Step 6 — If it's your turn, answer now
 
-If the role resolved in Step 3 has an open question — one it already had, or one this very run's
-Step 5 just opened or reopened for it — ask it here instead of leaving it to a status report:
+The invoking user's role has an open entry (existing, or opened this run):
 
-1. Show the exact open question(s) for that role: their `Q-<CODE>` ids and full text.
-2. Wait for the user's answer.
-3. Record it in that role's tracking comment per [Resolving](#resolving), attributed to the
-   current user by name — same mechanism as any other answer, just arriving synchronously instead
-   of found in the thread.
-4. Re-run Step 5 — the new answer may open, close, or reshape questions for other roles.
-
-Skip this step entirely if the invoking user's role has no open question this run.
+1. Show the open entries for that role: `Q-<CODE>` ids and full text.
+2. Wait for the answer, then hold it to the [Resolving](#resolving) bar right here: partial or
+   vague → ask the focused follow-up in the conversation now. One extra turn here saves a whole
+   async round-trip.
+3. Plan the tracking-comment update per [Resolving](#resolving), attributed to the current user.
+4. Re-evaluate Step 5 from what you already hold — the snapshot plus this answer. No re-fetch.
 
 ## Step 7 — Minimal-contact re-asks
 
-When a later role's answer invalidates something an earlier role already settled, don't re-ping
-them immediately. Note it, and only surface it the next time that role would naturally be
-addressed anyway — folded into that same ask, not a separate one. There is nothing to persist for
-this: re-derive it from the thread every run, the same way you derive everything else.
+When a later answer invalidates something an earlier role settled, hold it until that role is next
+addressed anyway, and fold it into that same ask. Nothing to persist: it's re-derived from the
+thread each run.
+
+## Step 8 — Write: plan, check, apply, verify
+
+1. **Plan** every write of the run up front: each role's tracking-comment edit or new comment
+   (bodies written to `$run/<code>.md`), labels to add, labels to remove, and whether this run
+   clears the frontier.
+2. **Check once**, right before the first write — compare with the snapshot:
+   ```
+   GH_PAGER=cat gh api repos/<o>/<r>/issues/<n> --jq '[.labels[].name] | sort'
+   GH_PAGER=cat gh api --paginate repos/<o>/<r>/issues/<n>/comments --jq '.[] | "\(.id) \(.updated_at)"'
+   ```
+   Any difference → stop, write nothing, tell the user to re-run.
+3. **Comments:** edit with `gh api -X PATCH repos/<o>/<r>/issues/comments/<id> -F body=@$run/<code>.md`;
+   create with `gh api repos/<o>/<r>/issues/<n>/comments -F body=@$run/<code>.md`. The response
+   echoes the saved comment — that's your confirmation, no re-read.
+4. **Clearing the frontier:** call the Skill tool for `to-spec`, giving it the issue body plus
+   every role's full tracking-comment chain (oldest first) as its context in place of a live
+   conversation. Tell it explicitly: append the spec to *this* issue (`<owner/repo>#<number>`),
+   don't open a new one.
+5. **Labels:** one `gh issue edit --add-label` or `--remove-label` per label, never combined —
+   adds first, then removes, `frontier:ready` last. Touch only `frontier:*` labels.
+6. **A failed write may be partial.** Re-fetch just that resource (the comment, or the label list)
+   before retrying or reporting.
+7. **Verify** with one label read: a `frontier:<code>` for each role still holding an open entry
+   and none for any other role; on clearing, no `frontier:<code>` left and `frontier:ready`
+   present. Report any mismatch to the user specifically.
 
 ## One comment per role — and the authorship wall
 
-Each role gets a single running comment holding its whole Q&A history on this issue: every
-question asked of that role and, inline beneath each, its answer once resolved. Address the role,
-not a person — a role can have several people behind it. Entry format:
+Each role gets a single running comment holding its whole Q&A history on this issue: every entry
+asked of that role and, beneath each, its answer. Address the role, not a person — a role can have
+several people behind it.
 
 ```
 🎯 **Frontier — <Role Name>**
 
 **Q-<CODE>-<major>.<minor>**
 <question body>
-✅ Answered by @<github-login>: <answer, or a one-line paraphrase if it arrived via Step 6>
+✅ Answered by @<github-login>: <answer>
 ```
 
-An entry with no `✅ Answered by` line is still open. IDs are hierarchical per role: bump
-`<major>` for a new question topic, add a `.minor` for a follow-up on an existing one.
+IDs are hierarchical per role: bump `<major>` for a new topic, `.minor` for a follow-up.
 
-GitHub only lets a comment's original author (or a repo admin) edit it — you're running as
-whichever human invoked you, and that changes from run to run, so you will regularly be unable to
-edit the comment a *previous* run created. Handle this in [Asking](#asking) and
-[Resolving](#resolving) the same way:
+GitHub only lets a comment's author (or a repo admin) edit it, and you run as whichever human
+invoked you. Decide from the snapshot's `user` field, before writing:
 
-1. Find the role's most recent tracking comment (search comments for the `🎯 **Frontier — <Role
-   Name>**` header; there may be more than one — see step 3).
-2. Its author is the current user (Step 3's login)? Edit it directly.
-3. Otherwise, post a **new** comment for this role — same header, first line noting
-   `_(continued from <link to the previous one>)_` — and use that going forward. This is now the
-   role's active tracking comment; older ones stay as read-only history.
+1. Take the role's most recent tracking comment (header `🎯 **Frontier — <Role Name>**`).
+2. Its author is the current user → edit it.
+3. Otherwise → new comment with the same header and a first line
+   `_(continued from <html_url of the previous one>)_`. This becomes the active one; older ones are
+   read-only history.
 
-A role's frontier can therefore span a short chain of comments. When reading its history (Step 5),
-read the whole chain, oldest first, not just the latest — an older one can still hold an entry no
-later one answered.
+A role's history is its whole chain, oldest first — an older comment can still hold an open entry.
 
 ## Asking
 
-New question, or a follow-up on an already-open one: append an entry (or a `.minor` entry) to the
-role's active tracking comment, per the rule above.
+Append an entry (or a `.minor` follow-up) to the role's active tracking comment.
 
 ## Resolving
 
-Answer found in the thread, or arriving synchronously via Step 6: edit the entry it answers, in
-the role's active tracking comment, to add its `✅ Answered by` line — never edit a human's own
-comment; the answer's *content* comes from there, but it's recorded into the tracking comment, not
-onto their comment.
+`✅ Answered by` goes on an entry only when the answer meets its whole ask **and** is
+**actionable**: concrete enough to implement or verify — exact wording, behavior, and constraints a
+test could check.
+
+- **Partial** (a compound entry, some parts answered): add
+  `◐ Partial — @<login>: <what was answered>` beneath it and a `.minor` entry for exactly the
+  missing part. The parent gets its `✅` line, stating the complete answer, once its last `.minor`
+  is answered.
+- **Vague** (e.g. "have announcement wording"): the entry stays open; add a focused `.minor`
+  asking for the concrete wording, behavior, and testable constraints.
+
+The answer's content comes from the human's words — found in a thread comment, or given in
+conversation — and is recorded into the tracking comment. A human's own comment is never edited.
 
 ## Labels
 
-- `frontier:<code>` (e.g. `frontier:arch`, lowercase) — this role currently owes an answer.
-  Several can be set at once.
-- `frontier:ready` — every relevant role's frontier is clear. Stable, reserved name: a future
-  automation stage keys off it, so don't repurpose it.
-
-## Writing safely
-
-No server enforces exclusivity between concurrent runs — you do:
-
-- Immediately before any write (comment post, comment edit, or label change), re-fetch exactly the
-  thing you're about to touch (that comment's body, or the issue's current labels) and compare it
-  to what you read in Step 4/5. Changed since then → stop and tell the user to re-run rather than
-  write over it.
-- Add or remove only the specific `frontier:<code>` label(s) the current transition calls for.
-  Never replace the whole label set.
-- Only ever create new comments or edit your own — as above.
+- `frontier:<code>` (lowercase, e.g. `frontier:arch`) — this role holds an open entry. Several can
+  be set at once.
+- `frontier:ready` — every relevant role is clear. Stable, reserved name: a future automation
+  stage keys off it.
