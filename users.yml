@@ -1,0 +1,20 @@
+# User <-> role mapping for OneCX Frontier.
+#
+# - `roles` lists the role slugs this person can act as (must match a `roles/<slug>.md` file).
+# - `identities` is issue-system-agnostic: `github` is used today; other systems (e.g. `jira`)
+#   can be added as additional keys later without changing this schema.
+# - A person can hold multiple roles; a role can have multiple people.
+#
+# Example (replace with real mappings):
+#
+# users:
+#   - name: Jane Doe
+#     roles: [architect]
+#     identities:
+#       github: janedoe-gh
+#   - name: John Smith
+#     roles: [business-analyst, architect]
+#     identities:
+#       github: jsmith
+
+users: []
