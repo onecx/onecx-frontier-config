@@ -21,21 +21,47 @@ since. Re-fetch.
 - [SETUP.md](SETUP.md): one-time local bootstrap, only needed the first time frontier runs on a
   machine.
 
-## Step 1 — Config repo
+## Step 1 — What are we working on
 
-Read `~/.config/frontier/config.yml` for `config_repo` (and optional `default_repo`). Missing
-entirely → this machine has never run frontier: follow [SETUP.md](SETUP.md), then continue here.
+Parse the invocation to find the **target repo** first — which config repo applies (Step 2)
+depends on it:
 
-Otherwise refresh the local cache before doing anything else:
+- An issue URL/`owner/repo#number` → target repo is embedded in it; continuing that issue.
+- No issue reference, but requirement content → creating a new issue. Resolve the target repo:
+  current directory's `git remote` if it's a checkout of a project repo, else the user config's
+  `default_repo` (Step 2), else ask (and offer to save the answer as `default_repo` for next time).
+  Don't create the issue yet — Step 4 does that, once identity is resolved.
+- Neither → ask what ticket to work on.
+
+## Step 2 — Config repo
+
+A project can pin its own config repo by committing `.frontier.yml` at its root:
+
+```yaml
+config_repo: https://github.com/onecx/onecx-frontier-config
+```
+
+Check the target repo for it first — regardless of whether it's checked out locally:
 
 ```
-git -C ~/.cache/frontier/config-repo pull --ff-only
+gh api repos/<owner>/<repo>/contents/.frontier.yml --jq '.content' | base64 -d
+```
+
+Found → that's the config repo for this run. Not found (404) → fall back to `config_repo` in
+`~/.config/frontier/config.yml`. Neither exists → this machine has never run frontier and this
+project hasn't pinned one: follow [SETUP.md](SETUP.md), then continue here.
+
+Once resolved, refresh the local cache before doing anything else (keyed by config repo URL, since
+different projects may point at different ones):
+
+```
+git -C ~/.cache/frontier/<config-repo-slug> pull --ff-only
 ```
 
 This gives you `roles/*.md` (each with `name` and `code` frontmatter, an "Answers" section, a
 "Does not answer" section) and `users.yml` (`users[].roles`, `users[].identities.github`).
 
-## Step 2 — Who's asking
+## Step 3 — Who's asking
 
 ```
 gh api user --jq .login
@@ -44,22 +70,14 @@ gh api user --jq .login
 Match against `users.yml` → `identities.github`. No match, or matches more than one role: ask the
 user directly which role they're acting as right now — don't guess.
 
-## Step 3 — What are we working on
+## Step 4 — Get the issue
 
-Parse the invocation:
+Creating a new issue (Step 1 found content, no existing issue): create it now
+(`gh issue create --repo <repo> --title ... --body ...`) with the current user's role attributed
+in the body. Treat this role's own concerns as already addressed for this draft — they just wrote
+it, there's nothing to ask them about their own submission — then continue to Step 5.
 
-- An issue URL/`owner/repo#number` → continuing that issue. Go to Step 4.
-- No issue reference, but requirement content → creating a new issue. Resolve the target repo:
-  current directory's `git remote` if it's a checkout of a project repo, else the config's
-  `default_repo`, else ask (and offer to save the answer as `default_repo` in
-  `~/.config/frontier/config.yml` for next time).
-  Create the issue (`gh issue create --repo <repo> --title ... --body ...`) with the current
-  user's role attributed in the body. Treat this role's own concerns as already addressed for this
-  draft — they just wrote it, there's nothing to ask them about their own submission — then
-  continue to Step 4 to find who's actually needed next.
-- Neither → ask what ticket to work on.
-
-## Step 4 — Gather the issue
+Continuing an existing issue: fetch it.
 
 ```
 gh issue view <number> --repo <owner/repo> --json number,title,body,author,labels,comments,url
