@@ -23,7 +23,7 @@ users:
     identities:
       github: SchettlerKoehler
   - name: Benjamin
-    roles: [business-analyst]
+    roles: [business-analyst,software-engineer,ux-designer]
     identities:
       github: BenjaminPabst
   - name: Bastian
