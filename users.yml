@@ -17,4 +17,16 @@
 #     identities:
 #       github: jsmith
 
-users: []
+users: 
+  - name: Jan
+    roles: [architect]
+    identities:
+      github: SchettlerKoehler
+  - name: Benjamin
+    roles: [architect]
+    identities:
+      github: BenjaminPabst
+  - name: Bastian
+    roles: [software-engineer]
+    identities:
+      github: bastianjakobi
